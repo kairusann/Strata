@@ -16,8 +16,16 @@
 // each B already multiplied by its own s.  A and B stay fp32 on every device that runs the layer (tens of MB), the
 // products are fp32.  Off unless an adapter is loaded; a loaded one is switched per request through a device flag,
 // so the captured graphs are the same either way.  With the flag off the projection's output is untouched: the
-// result is bit-identical to the engine without an adapter.  The MTP draft layer never has one (it drafts; the
-// verified tokens are the adapted model's).
+// result is bit-identical to the engine without an adapter, EXCEPT with the routed / shared expert targets below
+// loaded: their kernel choices stay (the decode experts keep FP32 gate / up instead of the fused em 8 launch, the
+// shared expert is not folded in as a 9th route), so an off request then matches only to rounding.  Without --lora
+// nothing of this runs.  The MTP draft layer never has an adapter of its own (it drafts; the verified tokens are the
+// adapted model's); it reads the token embedding through the same gather, so a token_embd adapter reaches it too.
+//
+// Beyond the slots (loader in program/generate.cpp, hooks named at each function below): the shared expert's down
+// (kShexpDown), the PLE value (kPleValue), the routed experts' down (lora_experts_*: decode / verify GPU groups,
+// the host pool, the prompt path's fused int8 kernels) and the token embedding (lora_embd_*).  A prompt path without a
+// hook (the layer-major walk, MMQ / FP16 expert layers) declines or stops with an error rather than drop them.
 #pragma once
 
 #include <cstdint>
@@ -66,7 +74,9 @@ enum class LoraTarget : int64_t {
     kAttnQ = 3,      ///< blk.<l>.attn_q.weight (QSA: n_embd -> n_head * 2 * head_dim, the q|gate rows), on the mixer's output
     kAttnK = 4,      ///< blk.<l>.attn_k.weight (QSA: n_embd -> n_head_kv * head_dim)
     kAttnV = 5,      ///< blk.<l>.attn_v.weight (QSA: n_embd -> n_head_kv * head_dim)
-    kCount = 6,
+    kPleValue = 6,   ///< blk.<l>.ple_value.weight (the PLE layer: n_embd -> n_embd, on the gathered n-gram embedding)
+    kShexpDown = 7,  ///< blk.<l>.ffn_down_shexp.weight (n_ff_shexp -> n_embd, on silu(gate) * up: lora_apply_swiglu)
+    kCount = 8,
 };
 
 struct Lora {
@@ -118,5 +128,84 @@ uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers);
 void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
 /// The same with x as FP16 bits (the prompt path's gated attention, `attn_h`).
 void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
+/// The same with x = silu(gate) * up, formed exactly as the engine's SwiGLU (__fmul_rn of g / (1 + __expf(-g)) and
+/// up), from the FP32 gate and up BEFORE the down projection quantizes them: the shared expert's down
+/// (LoraTarget::kShexpDown).  ld: the stride of a token's gate / up rows (0 = n_in).  Capturable for any n (the layer's
+/// own buffer, kLoraCaptureTokens tokens at a time).
+void lora_apply_swiglu(int64_t slot, const float* gate, const float* up, int64_t ld, int64_t n, float* y, int64_t ldy,
+                       void* stream);
+
+// ---- Targets the slot table cannot hold (an adapter with them is only taken whole: the loader refuses a file with a
+// target no hook covers).  Both read the same per-request device flag as the slots; off, nothing is written.
+//
+// Routed experts (blk.<l>.ffn_down_exps.weight): expert e's down projection W_e becomes W_e + s B A_e, A_e = rank x n_ff
+// per expert, B = n_embd x rank SHARED by the layer's experts (the loader refuses per-expert B).  The delta is added to
+// the expert's own output row BEFORE the router weight: the combine then weights it exactly once, whichever path (the
+// GPU's VRAM or PCIe groups, the host pool) ran the expert.
+//
+// Token embedding (token_embd.weight): row t of the embedding gets s B A[:, token]; A is stored token-major.
+struct LoraExpertsHost {
+    int64_t n_expert = 0, n_ff = 0, n_embd = 0, rank = 0;   ///< rank 0: the layer has none
+    std::vector<float> a;   ///< n_expert x rank x n_ff
+    std::vector<float> b;   ///< n_embd x rank, already scaled
+};
+struct LoraEmbdHost {
+    int64_t n_vocab = 0, n_embd = 0, rank = 0;              ///< rank 0: none
+    std::vector<float> a;   ///< n_vocab x rank (token-major)
+    std::vector<float> b;   ///< n_embd x rank, already scaled
+};
+/// Largest rank of the two extensions (a block keeps one entry's A_e h in registers).
+constexpr int64_t kLoraExtMaxRank = 8;
+/// Before lora_upload (which then uploads these too, on every device lora_replicate reaches).  `experts` has one entry
+/// per layer (rank 0 = none).
+bool lora_stage_ext(const std::vector<LoraExpertsHost>& experts, const LoraEmbdHost& embd, std::string& err);
+bool lora_covers_experts(int64_t layer);
+bool lora_covers_any_experts();
+bool lora_covers_embd();
+/// Any target beyond PR 9065's projections (routed / shared experts, the PLE value, the embedding): the paths that do not
+/// hook them (the prompt path's layer-major walk) step aside.
+bool lora_ext_loaded();
+
+/// x[t * ldx + :] += s B A[:, tokens[t]] for t < n (device tokens; ldx 0 = n_embd).  No-op without an embedding adapter.
+void lora_embd_apply(const int32_t* tokens, int64_t n, float* x, int64_t ldx, void* stream);
+/// The same; tokens null: every row is `token` (a host id: a one-row gather).
+void lora_embd_apply_one(const int32_t* tokens, int64_t token, int64_t n, float* x, int64_t ldx, void* stream);
+
+/// A routed-expert call (native_expert_grouped's groups): for each entry i in [grp_start[0], grp_start[*n_groups]),
+/// expert = ids[ent_dst[i]] (ent_dst is the routing index t * k + j, `ids` the router's [T, k]), h = silu(gate[i]) *
+/// up[i] (FP32 rows of n_ff), out[ent_dst[i] * ldo + :] += s B (A_expert h).  cap_entries bounds the grid.
+void lora_experts_apply(int64_t layer, const int32_t* ids, const float* gate, const float* up, const int32_t* grp_start,
+                        const int32_t* n_groups, const int32_t* ent_dst, int64_t cap_entries, float* out, int64_t ldo,
+                        void* stream);
+/// The prompt path's fused experts: H as their int8 rows (64 codes + float4 {d0, d1, sum0, sum1} per 64 values, the
+/// row of pair i at slot[i]); pair i (routing index t * k + j, `ids` [n_pairs]) adds s B (A_ids[i] h) to dm[slot[i]].
+/// Rows in [skip_lo, skip_hi) are skipped (the CPU's share, which the pool adapts itself).  h here is the int8 H the
+/// down projection itself reads.
+void lora_experts_apply_i8(int64_t layer, const int32_t* ids, const int32_t* slot, int64_t n_pairs, const void* ha,
+                           float* dm, int64_t ldo, int64_t skip_lo, int64_t skip_hi, void* stream);
+/// The host pool: out[0, n_embd) += s B (A_expert h), h the FP32 silu(gate) * up row the pool quantizes for its down.
+void lora_experts_host(int64_t layer, int64_t expert, const float* h, float* out);
+/// The host pool's tables for one expert (false: the request has the adapter off, or the layer has none).  A_e is
+/// rank x n_ff, B n_embd x rank; the pool applies them with lora_expert_math.hpp.
+bool lora_experts_host_tables(int64_t layer, int64_t expert, const float*& a, const float*& b, int& rank);
+
+/// The routed call's identity for native_expert_grouped, which sees only blob pointers: set around the call by the
+/// callers whose layer is a model layer (not the MTP draft layer).  A graph captures the launch with the values set.
+struct LoraExpertScope {
+    LoraExpertScope(int64_t layer, const int32_t* ids);
+    ~LoraExpertScope();
+};
+/// The scope in force (false: none, the call is not adapted).
+bool lora_expert_scope(int64_t& layer, const int32_t*& ids);
+/// The same for the shared expert's kernels (shared_expert / shared_expert_multi take no layer).
+struct LoraShexpScope {
+    explicit LoraShexpScope(int64_t layer);
+    ~LoraShexpScope();
+};
+/// The kShexpDown slot of the scope's layer, -1 when there is none or it is not adapted.
+int64_t lora_shexp_slot();
+/// The adapted kPleValue slot (the model has one PLE layer), -1 for none: ple_block, which takes no layer, adds it to
+/// the value projection it runs itself (a caller that hands it pre_value adds it to that).
+int64_t lora_ple_slot();
 
 }  // namespace strata::kernels
