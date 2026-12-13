@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/lora_expert_math.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -1349,7 +1350,27 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
+void ExpertPool::lora_coef(int e) {
+    const ExpertJobMulti& j = mjobs_[e];
+    if (j.lora_rank <= 0) return;
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const NativeFmt* const nfmt = j.fmt != nullptr ? j.fmt : nfmt_;
+    for (int t = 0; t < j.nt; ++t) strata::kernels::lora_expert_coef(j.lora_a, sb.ff[t], nfmt->n_ff, j.lora_rank, sb.lora_c[t]);
+}
+
+void ExpertPool::lora_rows(int e, int r0, int r1) {
+    const ExpertJobMulti& j = mjobs_[e];
+    if (j.lora_rank <= 0) return;
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    for (int t = 0; t < j.nt; ++t) strata::kernels::lora_expert_rows(j.lora_b, sb.lora_c[t], j.lora_rank, j.out[t], r0, r1);
+}
+
 void ExpertPool::native_rows(int e, int r0, int r1) {
+    native_rows_base(e, r0, r1);
+    if (mode_ == 6) lora_rows(e, r0, r1);
+}
+
+void ExpertPool::native_rows_base(int e, int r0, int r1) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
@@ -1551,6 +1572,7 @@ void ExpertPool::dep_task(int i) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
         for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        lora_coef(e);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
@@ -1577,6 +1599,7 @@ void ExpertPool::dep_task(int i) {
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    lora_rows(e, r0, r1);
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1645,6 +1668,11 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
+    for (int e = 0; e < n; ++e)
+        if (jobs[e].lora_rank > 0) {   // --lora is applied on the native row phases only
+            std::fprintf(stderr, "strata: --lora on the routed experts needs a native expert layout on the CPU\n");
+            std::abort();
+        }
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
         // one token at a time through the single-token path (the oracle contract has no multi kernel)
         std::vector<ExpertJob> single;
@@ -1717,6 +1745,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        for (int e = 0; e < nb; ++e) lora_coef(e);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);

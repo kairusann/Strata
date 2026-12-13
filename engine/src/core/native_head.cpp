@@ -1,3 +1,4 @@
+#include "strata/kernels/lora.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -629,10 +630,12 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
+    strata::kernels::lora_embd_apply(tokens, n_tok, out, n_embd_, stream);   // --lora on token_embd.weight
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
+    strata::kernels::lora_embd_apply_one(nullptr, token, 1, out, n_embd_, stream);   // --lora on token_embd.weight
 }
 
 }  // namespace strata::core

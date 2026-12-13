@@ -3027,6 +3027,11 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
     using strata::kernels::LoraTarget;
     std::vector<strata::kernels::LoraLayerHost> layers((size_t) (L * (int64_t) LoraTarget::kCount));
     auto slot_of = [&](LoraTarget t, int64_t l) { return (size_t) ((int64_t) t * L + l); };
+    // the targets outside the slots: the routed experts (per layer, B shared by the experts) and the token embedding.
+    // One file per target: a second file on the same one is refused (stacking them is not implemented).
+    std::vector<strata::kernels::LoraExpertsHost> experts((size_t) L);
+    strata::kernels::LoraEmbdHost embd;
+    const int64_t kExtR = strata::kernels::kLoraExtMaxRank;
     auto f32_of = [&](const strata::GgufFile& f, const strata::TensorInfo& t, std::vector<float>& out) -> bool {
         const uint8_t* p = f.tensor_data(t);
         out.resize((size_t) t.elements());
@@ -3058,8 +3063,17 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
                 err = path + ": made for '" + arch->s + "', not qwen4exp";
                 return false;
             }
+            // llama.cpp writes adapter.lora.alpha; some converters write adapter.lora_alpha.  Take either, refuse a
+            // file whose two spellings disagree (a scale that depends on which key a reader looks at)
             const strata::MetaValue* am = f.get("adapter.lora.alpha");
-            const double alpha = am != nullptr && am->is_num() ? am->num() : 0.0;
+            const strata::MetaValue* am2 = f.get("adapter.lora_alpha");
+            if (am != nullptr && !am->is_num()) am = nullptr;
+            if (am2 != nullptr && !am2->is_num()) am2 = nullptr;
+            if (am != nullptr && am2 != nullptr && am->num() != am2->num()) {
+                err = path + ": adapter.lora.alpha and adapter.lora_alpha disagree";
+                return false;
+            }
+            const double alpha = am != nullptr ? am->num() : am2 != nullptr ? am2->num() : 0.0;
             std::map<std::string, std::pair<const strata::TensorInfo*, const strata::TensorInfo*>> pairs;
             for (const strata::TensorInfo& t : f.tensors()) {
                 const bool is_a = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_a") == 0;
@@ -3072,6 +3086,25 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
             for (const auto& [base, pr] : pairs) {
                 if (pr.first == nullptr || pr.second == nullptr) { err = path + ": " + base + " lacks lora_a or lora_b"; return false; }
                 const strata::TensorInfo &ta = *pr.first, &tb = *pr.second;
+                if (base == "token_embd.weight") {   // llama.cpp's form: lora_a ne = [r, n_vocab], lora_b ne = [r, n_embd]
+                    if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[1] != g.n_vocab ||
+                        (int64_t) tb.shape[1] != N || ta.shape[0] != tb.shape[0] || ta.shape[0] == 0) {
+                        err = path + ": token_embd.weight: lora_a must be [r, " + std::to_string((long long) g.n_vocab) +
+                              "] and lora_b [r, " + std::to_string((long long) N) + "]";
+                        return false;
+                    }
+                    const int64_t r = (int64_t) ta.shape[0];
+                    if (r > kExtR) { err = path + ": token_embd.weight: rank " + std::to_string((long long) r) + " (at most " + std::to_string((long long) kExtR) + ")"; return false; }
+                    if (embd.rank != 0) { err = path + ": token_embd.weight: a second adapter on the token embedding (stacking it is not supported)"; return false; }
+                    std::vector<float> a, b;
+                    if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                    const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+                    for (float& v : b) v *= s;
+                    embd.n_vocab = g.n_vocab; embd.n_embd = N; embd.rank = r;
+                    embd.a = std::move(a);   // [n_vocab][r], token-major as ne0 = r is the fast axis
+                    embd.b = std::move(b);   // [n_embd][r]
+                    continue;
+                }
                 if (base == "output.weight") {   // the head: n_embd -> n_vocab, on the final mixer's output
                     if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[0] != N ||
                         (int64_t) tb.shape[1] != g.n_vocab || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
@@ -3098,11 +3131,49 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
                 }
                 const bool qsa = strata::core::is_qsa_layer(g, l);
                 const std::string w = which;
+                if (w == "ffn_down_exps") {   // lora_a ne = [n_ff, r, n_expert], lora_b ne = [r, n_embd, n_expert]
+                    if (ta.shape.size() != 3 || tb.shape.size() != 3 || (int64_t) ta.shape[0] != g.n_ff ||
+                        (int64_t) ta.shape[2] != g.n_expert || (int64_t) tb.shape[1] != N || (int64_t) tb.shape[2] != g.n_expert ||
+                        ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
+                        err = path + ": " + base + ": lora_a must be [" + std::to_string((long long) g.n_ff) + ", r, " +
+                              std::to_string((long long) g.n_expert) + "] and lora_b [r, " + std::to_string((long long) N) + ", " +
+                              std::to_string((long long) g.n_expert) + "]";
+                        return false;
+                    }
+                    const int64_t r = (int64_t) ta.shape[1];
+                    if (r > kExtR) { err = path + ": " + base + ": rank " + std::to_string((long long) r) + " (at most " + std::to_string((long long) kExtR) + ")"; return false; }
+                    if (experts[(size_t) l].rank != 0) { err = path + ": " + base + ": a second adapter on the routed experts (stacking them is not supported)"; return false; }
+                    std::vector<float> a, b;
+                    if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                    // the engine adds s B (A_e h) to each expert's own row with ONE B per layer: refuse a file whose B differs
+                    // between experts (bitwise), rather than run a different adapter
+                    const size_t per = (size_t) (N * r);
+                    for (int64_t e = 1; e < g.n_expert; ++e)
+                        if (std::memcmp(b.data(), b.data() + (size_t) e * per, per * sizeof(float)) != 0) {
+                            err = path + ": " + base + ": lora_b differs between experts (0 and " + std::to_string((long long) e) +
+                                  "); the engine supports one B shared by the layer's experts";
+                            return false;
+                        }
+                    const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+                    strata::kernels::LoraExpertsHost& x = experts[(size_t) l];
+                    x.n_expert = g.n_expert; x.n_ff = g.n_ff; x.n_embd = N; x.rank = r;
+                    x.a = std::move(a);   // [n_expert][r][n_ff]
+                    x.b.assign(b.begin(), b.begin() + (std::ptrdiff_t) per);   // [n_embd][r]
+                    for (float& v : x.b) v *= s;
+                    continue;
+                }
                 const std::string want = qsa ? "attn_output" : "ssm_out";
                 // the QSA layers' q / k / v projections read the mixer's output (n_embd); q's rows are the q|gate pairs
                 LoraTarget target = LoraTarget::kMixerOut;
                 int64_t n_in = qsa ? g.n_head * g.head_dim : g.ssm_value_dim, n_out = N;
-                if (qsa && w == "attn_q") {
+                if (w == "ple_value") {   // the PLE layer's value projection, on the gathered n-gram embedding
+                    if (l != 1) { err = path + ": " + base + ": the PLE layer is blk.1"; return false; }
+                    target = LoraTarget::kPleValue;
+                    n_in = N;
+                } else if (w == "ffn_down_shexp") {   // on silu(gate) * up of the shared expert
+                    target = LoraTarget::kShexpDown;
+                    n_in = g.n_ff_shexp;
+                } else if (qsa && w == "attn_q") {
                     target = LoraTarget::kAttnQ;
                     n_in = N;
                     n_out = g.n_head * 2 * g.head_dim;
@@ -3112,7 +3183,8 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
                     n_out = g.n_head_kv * g.head_dim;
                 } else if (want != w) {
                     err = path + ": " + base + ": the engine adapts only blk." + std::to_string(l) + "." + want +
-                          (qsa ? ".weight, attn_q / attn_k / attn_v" : ".weight") + " and output.weight";
+                          (qsa ? ".weight, attn_q / attn_k / attn_v" : ".weight") +
+                          ", ffn_down_shexp, ffn_down_exps, blk.1.ple_value, token_embd.weight and output.weight";
                     return false;
                 }
                 // llama.cpp's shapes: lora_a ne = [n_in, r], lora_b ne = [r, n_out]
@@ -3137,10 +3209,15 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
             return false;
         }
     }
-    int covered = 0;
+    int covered = 0, targets = 0;
     for (int64_t l = 0; l < L; ++l)
         covered += layers[slot_of(LoraTarget::kMixerOut, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnQ, l)].rank > 0 ||
-                   layers[slot_of(LoraTarget::kAttnK, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnV, l)].rank > 0;
+                   layers[slot_of(LoraTarget::kAttnK, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnV, l)].rank > 0 ||
+                   layers[slot_of(LoraTarget::kPleValue, l)].rank > 0 || layers[slot_of(LoraTarget::kShexpDown, l)].rank > 0 ||
+                   experts[(size_t) l].rank > 0;
+    for (const auto& h : layers) targets += h.rank > 0;
+    for (const auto& x : experts) targets += x.rank > 0;
+    targets += embd.rank > 0;
     const bool head = layers[slot_of(LoraTarget::kHead, 0)].rank > 0;
     {
         strata::core::SessionIdentityBuilder b(0x4c4f5241ull);   // "LORA"
@@ -3152,15 +3229,26 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
             b.bytes("a", h.a.data(), h.a.size() * sizeof(float));
             b.bytes("b", h.b.data(), h.b.size() * sizeof(float));
         }
+        for (size_t l = 0; l < experts.size(); ++l) {   // (absent without these targets: the earlier digests stay)
+            if (experts[l].rank == 0) continue;
+            b.i64("experts", (int64_t) l);
+            b.bytes("ea", experts[l].a.data(), experts[l].a.size() * sizeof(float));
+            b.bytes("eb", experts[l].b.data(), experts[l].b.size() * sizeof(float));
+        }
+        if (embd.rank > 0) {
+            b.bytes("ta", embd.a.data(), embd.a.size() * sizeof(float));
+            b.bytes("tb", embd.b.data(), embd.b.size() * sizeof(float));
+        }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"
     }
-    const uint64_t bytes = strata::kernels::lora_device_bytes(layers);
+    if (!strata::kernels::lora_stage_ext(experts, embd, err)) return false;
     if (!strata::kernels::lora_upload(layers, L, err)) return false;
+    const uint64_t bytes = strata::kernels::lora_device_bytes();
     summary = std::to_string(covered + (head ? 1 : 0));
-    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d layers adapted%s, %.1f MiB per device\n",
-                 o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", covered, head ? " + the output head" : "",
-                 (double) bytes / (1024.0 * 1024.0));
+    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d targets, %d layers adapted%s%s, %.1f MiB per device\n",
+                 o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", targets, covered, head ? " + the output head" : "",
+                 embd.rank > 0 ? " + the token embedding" : "", (double) bytes / (1024.0 * 1024.0));
     return true;
 }
 

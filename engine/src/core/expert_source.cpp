@@ -1,4 +1,5 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+#include "strata/kernels/lora.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
@@ -5948,6 +5949,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = b;
                 nj.nt = 0;
                 nj.fmt = nullptr;
+                nj.lora_rank = 0;   // --lora on the routed experts: this expert's tables (none while the request has it off)
+                if (!strata::kernels::lora_experts_host_tables(d.layers, e, nj.lora_a, nj.lora_b, nj.lora_rank)) nj.lora_rank = 0;
 #if defined(STRATA_HAVE_Q4S)
                 nj.q4s = q4s_b != nullptr ? q4s_h : nullptr;
 #endif
@@ -5970,6 +5973,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+                nj.lora_a = d.jobs_multi[(size_t) prev].lora_a;
+                nj.lora_b = d.jobs_multi[(size_t) prev].lora_b;
+                nj.lora_rank = d.jobs_multi[(size_t) prev].lora_rank;
 #if defined(STRATA_HAVE_Q4S)
                 nj.q4s = d.jobs_multi[(size_t) prev].q4s;
 #endif

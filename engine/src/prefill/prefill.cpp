@@ -5488,6 +5488,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                    strata::kernels::lora_apply(strata::kernels::lora_ple_slot(), emb, N, nb, val, N, m.cs);   // --lora on ple_value
                     try {
                         strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                                   gate, (int) nb, m.cs);
@@ -6264,6 +6265,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.sh_h, kFF, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
 #endif
+                        try {   // --lora on ffn_down_shexp, from the FP32 gate / up rows
+                            strata::kernels::lora_apply_swiglu(strata::kernels::lora().slot(strata::kernels::LoraTarget::kShexpDown, l),
+                                                               m.sgate, m.sup, kFF, T, m.shared, N, m.cs);
+                        } catch (const std::exception& ex) { err = std::string("prefill: ") + ex.what(); return false; }
                         return true;
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
@@ -6934,7 +6939,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 use_i8_cpu = strata::core::rdna23_cpu_active() && !no_i8_cpu && !q2 &&
 #endif
                                              cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
-                                             strata::kernels::cpu::i8_cpu_avx512_supported(cf.gu_type, cf.d_type);
+                                             strata::kernels::cpu::i8_cpu_avx512_supported(cf.gu_type, cf.d_type) &&
+                                             !strata::kernels::lora_covers_experts(l);   // --lora: the pool's row phases add it
 #endif
                                 const size_t act_stride = use_i8_cpu ? std::max(AB, (size_t) (N / 32) * 36) : AB;
                                 if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
@@ -7058,6 +7064,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             j.q4s = q4s_l ? cpu_q4s[(size_t) e] : nullptr;
 #endif
                                             j.nt = std::min<int>(strata::kernels::cpu::MAXT, m.cnt[(size_t) e] - r0j);
+                                            if (!strata::kernels::lora_experts_host_tables(l, e, j.lora_a, j.lora_b, j.lora_rank)) j.lora_rank = 0;
                                             for (int r = 0; r < j.nt; ++r) {
                                                 const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;
                                                 if (q2) j.act[r] = &m.cpu_actq[(size_t) src_h[(size_t) p]];
@@ -8496,6 +8503,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             release_to(m.g->n_expert);
                         }
                     }
+                    if (strata::kernels::lora_covers_experts(l)) {
+                        // --lora on the routed experts: the GPU's rows from the fused kernels' int8 H (the CPU's share added its own
+                        // in the pool).  Every other prompt-path form stops here rather than answer without the adapter.
+                        if (!(fused_l || fz_staged_l) || dm16_used || peer_now || !lay.native || fp8_supported ||
+                            mmq_gt == (int) strata::quant::Type::NVFP4) {
+                            err = "prefill: --lora on the routed experts covers the fused prompt kernels only (layer " + std::to_string(l) +
+                                  " took another path)";
+                            return false;
+                        }
+                        const int64_t skip_lo = cpu_fut.valid() ? cpu_at : 0, skip_hi = cpu_fut.valid() ? cpu_at + rows_cpu : 0;
+                        try {
+                            strata::kernels::lora_experts_apply_i8(l, m.ids, m.slot_dev, T * K, m.H, m.Dm, N, skip_lo, skip_hi, m.cs);
+                        } catch (const std::exception& ex) { err = std::string("prefill: ") + ex.what(); return false; }
+                    }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
                         if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
@@ -9327,6 +9348,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         }
     }
     if (m.fused_bufs) { why = "the fused expert layout"; return 0; }
+    if (strata::kernels::lora_ext_loaded()) { why = "--lora on the experts, the PLE value or the embedding"; return 0; }
     if (!m.GU || !m.Dm || (n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)

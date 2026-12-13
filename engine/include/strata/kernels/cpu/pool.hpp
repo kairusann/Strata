@@ -70,6 +70,11 @@ struct ExpertJobMulti {
     /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
     /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
     const NativeFmt* fmt = nullptr;
+    /// --lora on the routed experts (strata/kernels/lora.hpp): this expert's A_e (lora_rank x n_ff) and the layer's B
+    /// (n_embd x lora_rank, scaled); out[t] += B (A_e h_t) after the down rows, h_t the FP32 SwiGLU row.  Null: none.
+    const float* lora_a = nullptr;
+    const float* lora_b = nullptr;
+    int lora_rank = 0;
 #if defined(STRATA_HAVE_Q4S)
     /// Q4S (.strata Section 4): when non-null, `blob` is the raw Section 4 slab body and `*q4s` is its 256-B header
     /// (zero-copy mmap); when null on a kNativeTypeQ4s layer, `blob` starts with Q4sBlobHeader followed by body at +256.
@@ -323,6 +328,7 @@ private:
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
     void native_rows(int e, int r0, int r1);
+    void native_rows_base(int e, int r0, int r1);
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
@@ -414,7 +420,10 @@ private:
         alignas(64) float ff[MAXT][FF];
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+        float lora_c[MAXT][8];                          // --lora: A_e h per token (kLoraExtMaxRank)
     };
+    void lora_coef(int e);                     // --lora: the job's A_e h, once its h rows are complete
+    void lora_rows(int e, int r0, int r1);     // --lora: out rows [r0, r1) += B c, after the down rows
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;

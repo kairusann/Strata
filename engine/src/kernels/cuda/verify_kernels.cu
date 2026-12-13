@@ -2,6 +2,7 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
@@ -3723,6 +3724,7 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
                                   (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
                                                            group_elems, row_codes, row_groups, out);
     check("embedding_gather_dev");
+    if (lora_covers_embd()) lora_embd_apply(tokens, n_tok, out, n, stream);   // --lora on token_embd.weight
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {

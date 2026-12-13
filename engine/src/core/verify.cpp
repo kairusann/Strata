@@ -2148,6 +2148,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
                                               z_ + (size_t) tb * N, N, N, N, n, cs);
+                    strata::kernels::lora_apply(strata::kernels::lora_ple_slot(), ple_ + (size_t) tb * N, N, n, z_ + (size_t) tb * N, N, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE multi: ") + e.what();
                     return false;
@@ -2163,6 +2164,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     (int) N, NG_HC_DIM, n, cs);
                     }
                     bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
+                    strata::kernels::lora_apply(strata::kernels::lora_ple_slot(), ple_ + tb * N, N, n, ple_val_ + tb * N, N, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE batch: ") + e.what();
                     return false;
@@ -3409,7 +3411,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
                 !loop_on &&
 #endif
-                strata::kernels::native_expert_sh9_enabled() &&
+                strata::kernels::native_expert_sh9_enabled() && !strata::kernels::lora_ext_loaded() &&
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff)) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
                                 *tsd = v.get("ffn_down_shexp.weight"), *tsgi = v.get("ffn_gate_inp_shexp.weight");
@@ -3659,6 +3661,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else
 #endif
             try {
+                const strata::kernels::LoraShexpScope lora_sh_scope(l);   // --lora on ffn_down_shexp
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     (qdedup || sh_reuse_q8) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
@@ -3752,6 +3755,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
+            const strata::kernels::LoraExpertScope lora_scope(l, ids_ + tb * K);   // --lora on ffn_down_exps
+            if (!lay.native && strata::kernels::lora_covers_experts(l))
+                throw std::runtime_error("--lora on the routed experts needs a native expert pack");
             if (lay.native) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];

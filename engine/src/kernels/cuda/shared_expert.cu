@@ -19,6 +19,7 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/lora.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -700,6 +701,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
 #endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+    // --lora on ffn_down_shexp (LoraShexpScope, set by the caller for a model layer): s B (A h) on `out` before the gate
+    const int64_t lora_sh = lora_shexp_slot();
 #ifdef STRATA_WITH_LOOP
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
 #endif
@@ -721,7 +724,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                             sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
                                               want_w64_gate, w64_tc_gate_done, cs);
 #else
-    const bool w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+    const bool w64_tc_ran = lora_sh < 0 &&   // (the tensor-core path keeps no FP32 gate / up)
+                            sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
                                               want_w64_gate, w64_tc_gate_done, cs);
 #endif
     if (w64_tc_ran && w64_tc_gate_done) {
@@ -756,6 +760,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
 #endif
     const int n = (int) (n_ff * n_tok);
+    bool sw_in_gate = false;   // the SwiGLU rows were written over `gate` (the --lora hook reads h there)
 #ifdef STRATA_WITH_LOOP
     if (fused_swiglu_q81_enabled() && !has_down_lora) {
 #else
@@ -765,6 +770,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        sw_in_gate = true;
     }
     if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
         native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
@@ -777,6 +783,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     }
 #endif
+    if (lora_sh >= 0) {
+        if (sw_in_gate) lora_apply(lora_sh, gate, n_ff, n_tok, out, n_embd, stream);
+        else lora_apply_swiglu(lora_sh, gate, up, n_ff, n_tok, out, n_embd, stream);
+    }
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     }
 #endif
