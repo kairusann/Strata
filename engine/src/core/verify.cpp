@@ -3753,6 +3753,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer STRATA_EXPERT_NIBBLE converted holds its
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
+#if defined(STRATA_HAVE_Q4S)
+        if (strata::kernels::lora_covers_experts(l) && lay.native &&
+            lay.fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s && lay.fmt[(size_t) l].d_type == strata::core::kNativeTypeQ4s)
+            throw std::runtime_error("--lora on the routed experts does not cover .strata (Q4S) experts yet (layer " + std::to_string(l) + ")");
+#endif
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
             const strata::kernels::LoraExpertScope lora_scope(l, ids_ + tb * K);   // --lora on ffn_down_exps

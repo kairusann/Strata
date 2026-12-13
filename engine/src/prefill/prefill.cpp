@@ -8506,7 +8506,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (strata::kernels::lora_covers_experts(l)) {
                         // --lora on the routed experts: the GPU's rows from the fused kernels' int8 H (the CPU's share added its own
                         // in the pool).  Every other prompt-path form stops here rather than answer without the adapter.
-                        if (!(fused_l || fz_staged_l) || dm16_used || peer_now || !lay.native || fp8_supported ||
+                        bool q4s_lora = false;
+#if defined(STRATA_HAVE_Q4S)
+                        q4s_lora = layer_is_q4s(lay, l);   // .strata experts: no hook yet
+#endif
+                        if (q4s_lora || !(fused_l || fz_staged_l) || dm16_used || peer_now || !lay.native || fp8_supported ||
                             mmq_gt == (int) strata::quant::Type::NVFP4) {
                             err = "prefill: --lora on the routed experts covers the fused prompt kernels only (layer " + std::to_string(l) +
                                   " took another path)";

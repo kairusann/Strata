@@ -6917,6 +6917,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: LoRA: %s\n", le.c_str());
             return 2;
         }
+#if defined(STRATA_HAVE_Q4S)
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l)
+            if (strata::kernels::lora_covers_experts(l) && lay.fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s) {
+                std::fprintf(stderr, "strata generate: LoRA: the routed-expert targets (ffn_down_exps) do not cover .strata (Q4S) "
+                                     "experts yet (layer %lld); use a GGUF build, or an adapter without them\n", (long long) l);
+                return 2;
+            }
+#endif
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
